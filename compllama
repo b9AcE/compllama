@@ -2,7 +2,7 @@
 #
 # compllama
 #
-# Version: 20261014T0940
+# Version: 20261113T0422
 #
 # Compiles llama.cpp from source for ONE selected GPU backend, either
 # CUDA (nVidia) or Vulkan (any vendor). Backends are built separately
@@ -2222,7 +2222,11 @@ if [ -n "${llamacpp_version}" ] && [ "${llamacpp_version}" != "latest" ]; then
 
 	msg_info "Validating that llama.cpp tag '${release_tag}' exists..."
 	if [ "${use_offline}" = true ]; then
-		if ! git -C "${OFFLINE_CLONE}" rev-parse "${release_tag}" >/dev/null 2>&1; then
+		# Asked for as refs/tags/<name> and with --verify, so that only a
+		# tag passes. A bare "git rev-parse <name>" also succeeds for a
+		# branch, a commit range, and even the name of a file in the
+		# tree, which it merely echoes back.
+		if ! git -C "${OFFLINE_CLONE}" rev-parse -q --verify "refs/tags/${release_tag}^{commit}" >/dev/null 2>&1; then
 			msg_fatal "Tag '${release_tag}' does not exist in ${OFFLINE_CLONE}.\n$(tag_hint)"
 		fi
 	else
@@ -2408,9 +2412,31 @@ mkdir -p "$(dirname "${COMPILE_DIR}")"
 
 if [ "${use_offline}" = true ]; then
 	# Existence and identity were both checked during pre-flight.
+	#
+	# The CONTENTS of the clone are copied into a directory made here,
+	# hence the trailing "/.". Copying the clone by name would, if that
+	# name is a symlink (a clone kept on another disk, say), copy the
+	# link itself: the compile directory would then BE the clone, and
+	# the checkout and the whole build would happen inside it.
+	#
+	# The copy is deliberately the clone as it stands, uncommitted
+	# edits and untracked files included, so that llama.cpp can be
+	# built with local changes. Such a build is marked "-mod" in its
+	# reference further down.
 	msg_info "Copying source from ${OFFLINE_CLONE}..."
-	if ! cp -a "${OFFLINE_CLONE}" "${COMPILE_DIR}"; then
+	if ! mkdir -p "${COMPILE_DIR}" || ! cp -a "${OFFLINE_CLONE}/." "${COMPILE_DIR}/"; then
 		msg_fatal "Failed to copy ${OFFLINE_CLONE} to ${COMPILE_DIR}."
+	fi
+	# One thing is not wanted from the clone: a build directory left by
+	# compiling in it by hand. cmake would reuse its CMakeCache.txt, and
+	# with it every setting not explicitly overridden here, such as a
+	# backend switched on for that other build. Only the copy's is
+	# removed; the clone's own stays as it is.
+	if [ -e "${COMPILE_DIR}/build" ]; then
+		msg_info "Discarding the build directory that came along from the clone, for a clean configure..."
+		if ! rm -rf "${COMPILE_DIR}/build"; then
+			msg_fatal "Could not remove ${COMPILE_DIR}/build."
+		fi
 	fi
 	msg_ok "Source copied to ${COMPILE_DIR}."
 else
@@ -2463,10 +2489,26 @@ fi
 # them. Everything outside [A-Za-z0-9._-] becomes an underscore so
 # that a tag containing a slash or anything stranger cannot affect the
 # shape of the path.
+#
+# A source tree that differs from the commit it sits on gets "-mod"
+# (modified) appended, so that a build with local changes can never
+# pass for the plain tag. Local changes are a supported way to build.
+# git status is asked rather than "git describe --dirty",
+# git's own name for this state, because that sees only edits to
+# tracked files and would miss a newly added source file.
+# Ignored files do not count.
+# Only an --offline build can be modified,
+# while a fresh network clone never is.
 build_ref=$(git -C "${COMPILE_DIR}" describe --tags --always 2>/dev/null)
 if [ -z "${build_ref}" ]; then
 	build_ref="unknown"
 	msg_warn "Could not determine a git reference for this build, using 'unknown' in the directory name."
+else
+	local_changes=$(git -C "${COMPILE_DIR}" status --porcelain 2>/dev/null)
+	if [ -n "${local_changes}" ]; then
+		build_ref="${build_ref}-mod"
+		msg_note "The source has $(printf '%s\n' "${local_changes}" | wc -l) local change(s) not in git (see: git -C ${COMPILE_DIR} status). They are part of this build, which is marked -mod."
+	fi
 fi
 build_ref=$(printf '%s' "${build_ref}" | tr -c 'A-Za-z0-9._-' '_')
 
@@ -2596,8 +2638,33 @@ msg_info "Installing to ${LLAMACPP_PREFIX}..."
 run_logged "${COMPILE_DIR}/cmake_install.log" \
 	"Installation failed." \
 	sudo cmake --install build --config Release
-install_completed=true
 msg_ok "Installed to ${LLAMACPP_PREFIX}."
+
+# ─── Smoke test ──────────────────────────────────────────────────────
+# The new binary must start by itself before anything is switched over
+# to it. It is run the way the service will run it: no LD_LIBRARY_PATH,
+# so only its embedded RUNPATH and the linker cache can supply its
+# libraries, and none of the visible-device variables. A binary that
+# cannot start fails here, while /opt/llamacpp still points at the
+# previous build and the running service is untouched.
+#
+# install_completed is set only after this passes, so the exit trap
+# removes a build that cannot start. Left in /opt, it would be the
+# newest build of its backend and --activate would select it.
+msg_info "Checking that the new llama-server starts..."
+if ! smoke_output=$(env \
+	-u GGML_VK_VISIBLE_DEVICES \
+	-u CUDA_VISIBLE_DEVICES \
+	-u ROCR_VISIBLE_DEVICES \
+	-u HIP_VISIBLE_DEVICES \
+	-u LD_LIBRARY_PATH \
+	"${LLAMACPP_PREFIX}/bin/llama-server" --version 2>&1); then
+	msg_error "The new llama-server does not start. It said:"
+	printf '%s\n' "${smoke_output}" >&2
+	msg_fatal "Nothing was switched: ${LLAMACPP_LINK} and the service are unchanged, and the new build is being removed."
+fi
+install_completed=true
+msg_ok "The new llama-server starts."
 
 # ─── Resolve the chosen GPU to a pinning value ───────────────────────
 # A CUDA choice already carries its UUID, which CUDA_VISIBLE_DEVICES
@@ -2609,13 +2676,9 @@ msg_ok "Installed to ${LLAMACPP_PREFIX}."
 # authoritative because it is the same code that will run in the
 # service.
 #
-# No LD_LIBRARY_PATH is set: the binary must find its own libraries
-# through its embedded RUNPATH, exactly as it will under systemd, even
-# though /opt/llamacpp still points at the previous build here. Any
-# LD_LIBRARY_PATH inherited from the user's shell is removed too, since
-# the service never has one. A broken RUNPATH, or a library reachable
-# only through the user's shell, therefore fails here, before the
-# symlink moves, rather than later in the service.
+# No LD_LIBRARY_PATH is set, for the same reason as in the smoke test
+# above: the binary must find its own libraries through its embedded
+# RUNPATH, exactly as it will under systemd.
 gpu_env_var=""
 gpu_value=""
 
@@ -2872,14 +2935,24 @@ unset _llamacpp_dir
 # are read in the same order as the unit's EnvironmentFile lines, so
 # /etc/localllama.conf wins in both places.
 #
-# Only lines shaped like KEY=value are acted on, so comments, blank
-# lines and anything malformed are skipped rather than producing an
-# error on every login.
+# Only lines whose whole name is a valid variable name are acted on,
+# so comments, blank lines and anything malformed are skipped. The
+# name is checked in full, not just its first character, because
+# export is a special builtin: handed an invalid name, a
+# non-interactive POSIX shell such as dash does not merely complain,
+# it exits, taking whatever was sourcing /etc/profile with it.
+# The "|| [ -n ... ]" also reads a last line that lacks a newline, as
+# systemd does.
 for _llamacpp_conf in /opt/llamacpp/llamacpp.conf /etc/localllama.conf; do
 	[ -r "${_llamacpp_conf}" ] || continue
-	while IFS= read -r _llamacpp_line; do
+	while IFS= read -r _llamacpp_line || [ -n "${_llamacpp_line}" ]; do
 		case "${_llamacpp_line}" in
-			[A-Za-z_]*=*) export "${_llamacpp_line?}" 2>/dev/null ;;
+			*=*)
+				case "${_llamacpp_line%%=*}" in
+					''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) ;;
+					*) export "${_llamacpp_line?}" ;;
+				esac
+				;;
 		esac
 	done < "${_llamacpp_conf}"
 done
